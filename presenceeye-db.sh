@@ -229,6 +229,9 @@ restore_backup() {
   read -r -s -p 'Destination MongoDB URI: ' destination_uri
   printf '\n'
   destination_uri="${destination_uri:-$MONGODB_URI}"
+  # A database named in the URI makes mongorestore skip every other database
+  # (restoring would report 0 documents); the target is set with --nsTo instead.
+  destination_uri="$(printf '%s' "$destination_uri" | sed -E 's#^([a-z+]+://[^/?]+)/[^?]*#\1/#')"
 
   printf '\nRestore mode:\n'
   printf '1) Safe merge (does not drop existing collections; duplicate documents may cause errors)\n'

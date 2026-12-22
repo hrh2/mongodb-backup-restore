@@ -36,6 +36,11 @@ load_config() {
   : "${MONGODB_DATABASE:?MONGODB_DATABASE is missing from .env}"
 
   BACKUP_ROOT="${BACKUP_DIR:-$SCRIPT_DIR/backups}"
+
+  # Optional second database: the materials service. Same cluster by default;
+  # set MATERIALS_MONGODB_URI only if it lives elsewhere.
+  MATERIALS_DATABASE="${MATERIALS_DATABASE:-}"
+  MATERIALS_MONGODB_URI="${MATERIALS_MONGODB_URI:-$MONGODB_URI}"
 }
 
 check_dependencies() {
@@ -60,8 +65,11 @@ timestamp() {
 }
 
 backup_database() {
-  local db="$MONGODB_DATABASE"
+  local db="$1" uri="$2"
   local stamp archive metadata temp_archive
+
+  # mongodump refuses a database in both the URI and --db: drop the one in the URI.
+  uri="$(printf '%s' "$uri" | sed -E 's#^([a-z+]+://[^/?]+)/[^?]*#\1/#')"
 
   stamp="$(timestamp)"
   mkdir -p "$BACKUP_ROOT"
@@ -75,22 +83,25 @@ backup_database() {
   printf 'Database: %s\nDestination: %s\n\n' "$db" "$archive"
 
   if ! mongodump \
-    --uri="$MONGODB_URI" \
+    --uri="$uri" \
     --db="$db" \
     --archive="$temp_archive" \
     --gzip; then
     rm -f -- "$temp_archive"
-    die "mongodump failed. No completed backup was saved."
+    printf 'ERROR: mongodump failed for %s. No completed backup was saved.\n' "$db" >&2
+    return 1
   fi
 
-  [[ -s "$temp_archive" ]] || {
+  if [[ ! -s "$temp_archive" ]]; then
     rm -f -- "$temp_archive"
-    die "Backup archive is empty."
-  }
+    printf 'ERROR: backup archive for %s is empty.\n' "$db" >&2
+    return 1
+  fi
 
   if ! gzip -t "$temp_archive"; then
     rm -f -- "$temp_archive"
-    die "Backup archive failed gzip integrity validation."
+    printf 'ERROR: backup archive for %s failed gzip integrity validation.\n' "$db" >&2
+    return 1
   fi
 
   mv -- "$temp_archive" "$archive"
@@ -104,6 +115,23 @@ backup_database() {
   printf '\nBackup completed and gzip integrity check passed.\n'
   printf 'File: %s\n' "$archive"
   printf 'Size: %s\n' "$(du -h -- "$archive" | awk '{print $1}')"
+}
+
+# One action backs up every configured database: PresenceEye, and the
+# materials service when MATERIALS_DATABASE is set.
+backup_all() {
+  local failed=0
+  backup_database "$MONGODB_DATABASE" "$MONGODB_URI" || failed=1
+  if [[ -n "$MATERIALS_DATABASE" ]]; then
+    backup_database "$MATERIALS_DATABASE" "$MATERIALS_MONGODB_URI" || failed=1
+  else
+    printf '\nMaterials service: MATERIALS_DATABASE is not set in .env, skipped.\n'
+  fi
+  if ((failed)); then
+    printf '\nOne or more backups FAILED. See the messages above.\n' >&2
+    return 1
+  fi
+  printf '\nAll configured backups completed.\n'
 }
 
 find_backups() {
@@ -258,6 +286,7 @@ show_configuration() {
   printf '\nCurrent configuration\n'
   printf '%s\n' '---------------------'
   printf 'Database:   %s\n' "$MONGODB_DATABASE"
+  printf 'Materials:  %s\n' "${MATERIALS_DATABASE:-[not set]}"
   printf 'Backup dir: %s\n' "$BACKUP_ROOT"
   printf 'URI:        [hidden]\n'
   printf '\nUse "Edit configuration" to change the source cluster or database.\n'
@@ -270,8 +299,9 @@ main_menu() {
     printf '   PresenceEye MongoDB Backup Utility\n'
     printf '========================================\n'
     printf 'Source database: %s\n' "$MONGODB_DATABASE"
+    [[ -n "$MATERIALS_DATABASE" ]] && printf 'Materials database: %s\n' "$MATERIALS_DATABASE"
     printf '\n'
-    printf '1) Create backup\n'
+    printf '1) Create backup (all configured databases)\n'
     printf '2) List backups\n'
     printf '3) Restore backup\n'
     printf '4) View configuration\n'
@@ -280,7 +310,7 @@ main_menu() {
     read -r -p 'Choose an option: ' choice
 
     case "$choice" in
-      1) backup_database; pause ;;
+      1) backup_all || true; pause ;;
       2) list_backups; pause ;;
       3) restore_backup; pause ;;
       4) show_configuration; pause ;;
